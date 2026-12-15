@@ -14,6 +14,14 @@ body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 "Familjen Gro
 main{max-width:640px;margin:0 auto;padding:14px}
 h1{font-size:1.5rem;margin:4px 0 12px;letter-spacing:-.01em}
 .stage{position:relative;background:#0b1220;border-radius:14px;overflow:hidden;aspect-ratio:3/4;max-height:62vh;width:100%}
+.seg{display:flex;background:#d9e0ea;border-radius:10px;padding:3px;margin-bottom:10px}
+.seg button{flex:1;background:none;color:var(--ink);padding:8px}
+.seg button[aria-checked=true]{background:var(--ink);color:#fff}
+.seg button:disabled{opacity:.6}
+.chk{display:flex;gap:8px;align-items:center;color:var(--ink);margin-top:12px}
+.chk input{width:20px;height:20px}
+.stage::after{content:"";position:absolute;inset:0;border:10px solid var(--hit);border-radius:14px;opacity:0;transition:opacity .4s;pointer-events:none}
+.stage.flash::after{opacity:1;transition:none}
 .stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 .msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;text-align:center;color:#cdd6e4;padding:24px}
 .bar{position:absolute;left:0;right:0;bottom:0;padding:8px 12px;background:rgba(11,18,32,.78);color:#fff;font-size:.85rem;display:flex;justify-content:space-between;gap:8px}
@@ -42,6 +50,10 @@ li.hit:first-child{border-top:0}
 <main>
   <h1>Shelf Scanner</h1>
 
+  <div class="seg" role="radiogroup" aria-label="Scan mode">
+    <button id="m-shelf" role="radio" aria-checked="true">Shelf</button>
+    <button id="m-page" role="radio" aria-checked="false">Page</button>
+  </div>
   <div class="stage" id="stage">
     <video id="video" playsinline muted></video>
     <canvas id="overlay"></canvas>
@@ -57,10 +69,12 @@ li.hit:first-child{border-top:0}
       <button id="add">Add</button>
     </div>
     <div class="chips" id="chips"></div>
+    <button class="alt" id="clearKw" style="margin-top:10px;display:none">Clear all</button>
   </section>
 
   <section class="card">
     <h2>Scan settings</h2>
+    <div id="shelfOpts">
     <label for="orient">Text direction</label>
     <select id="orient">
       <option value="all">Covers and spines (all directions)</option>
@@ -68,8 +82,25 @@ li.hit:first-child{border-top:0}
       <option value="cw">Spines, top-to-bottom</option>
       <option value="ccw">Spines, bottom-to-top</option>
     </select>
+    <label for="speed">Speed</label>
+    <select id="speed">
+      <option value="balanced">Balanced (recommended)</option>
+      <option value="fast">Fast: more scans per second, may miss small text</option>
+      <option value="accurate">Accurate: higher resolution, slower</option>
+    </select>
+    </div>
+    <p class="small" id="pageNote" style="display:none">Page mode reads dense text at high resolution and highlights every match. Hold the phone steady about a hand’s length from the page. Each scan takes a few seconds.</p>
+    <label for="crop">Scan area</label>
+    <select id="crop">
+      <option value="1">Whole view</option>
+      <option value="0.7" selected>Centre 70% (faster)</option>
+      <option value="0.5">Centre 50% (fastest)</option>
+    </select>
+    <label class="chk"><input type="checkbox" id="blur" checked> Skip blurry frames</label>
     <label for="thr">Match strictness: <b id="thrv">75</b>%</label>
     <input type="range" id="thr" min="55" max="95" value="75">
+    <button class="alt" id="test" style="margin-top:12px">Test alert sound and vibration</button>
+    <p class="small" id="vibnote"></p>
     <p class="small">Lower finds more but guesses more. Scanning works best when you pause on each shelf for a moment.</p>
   </section>
 
@@ -85,16 +116,23 @@ li.hit:first-child{border-top:0}
 <script>
 const $ = s => document.querySelector(s);
 const video = $('#video'), overlay = $('#overlay'), octx = overlay.getContext('2d');
-const scanCanvas = document.createElement('canvas'), sctx = scanCanvas.getContext('2d', {willReadFrequently:true});
 
-let keywords = [], found = {}, highlights = [], worker = null, stream = null, running = false, audio = null, cycle = 0;
-const MAX_SIDE = 1100, HIGHLIGHT_MS = 2200, ALERT_GAP_MS = 4000;
+let keywords = [], found = {}, highlights = [], scheduler = null, builtWorkers = 0, stream = null, running = false, audio = null, cycle = 0, inflight = 0, scanTimes = [];
+const ALERT_GAP_MS = 4000;
+const PAGE = {workers:1, side:1800};
+let mode = 'shelf', builtKey = '';
+let cropF = 0.7, sharpRef = 0, sharpAt = 0, lastScanAt = 0, skipTimes = [];
+const sharpC = document.createElement('canvas'), sharpX = sharpC.getContext('2d', {willReadFrequently:true});
+const SPEEDS = {fast:{workers:3, side:720}, balanced:{workers:2, side:960}, accurate:{workers:2, side:1400}};
+let cfg = SPEEDS.balanced;
 
 /* ---------- keywords ---------- */
 try { keywords = JSON.parse(localStorage.getItem('shelf-kw') || '[]'); } catch (e) { keywords = []; }
 function saveKw(){ try { localStorage.setItem('shelf-kw', JSON.stringify(keywords)); } catch (e) {} }
 function renderChips(){
   const box = $('#chips'); box.textContent = '';
+  const ck = $('#clearKw'); ck.style.display = keywords.length ? '' : 'none';
+  if (!keywords.length) { delete ck.dataset.armed; ck.textContent = 'Clear all'; }
   keywords.forEach((k, i) => {
     const c = document.createElement('span'); c.className = 'chip' + (found[k] ? ' found' : '');
     c.append(k);
@@ -132,20 +170,28 @@ function union(boxes){
 }
 function findMatches(words){
   const toks = words.filter(w => w.confidence > 25).map(w => ({n:norm(w.text), b:w.bbox})).filter(t => t.n);
-  const thr = +$('#thr').value / 100, out = [];
+  const thr = +$('#thr').value / 100, out = [], all = mode === 'page';
   for (const kw of keywords) {
     const parts = kw.split(/\s+/).map(norm).filter(Boolean); if (!parts.length) continue;
-    const target = parts.join(''), need = target.length < 4 ? 1 : thr, n = parts.length;
-    let best = null;
+    const target = parts.join(''), need = target.length < 4 ? 1 : thr, n = parts.length, cands = [];
     for (let size = Math.max(1, n - 1); size <= n + 1; size++) {
       for (let i = 0; i + size <= toks.length; i++) {
         const win = toks.slice(i, i + size), s = win.map(t => t.n).join('');
         if (s.length < target.length * 0.6) continue;
         const sc = sim(s, target);
-        if (sc >= need && (!best || sc > best.sc)) best = {sc, win};
+        if (sc >= need) cands.push({sc, i, size, win});
       }
     }
-    if (best) out.push({kw, box:union(best.win.map(t => t.b)), score:best.sc});
+    cands.sort((a, b) => b.sc - a.sc);
+    const used = new Set();
+    for (const c of cands) {
+      let clash = false;
+      for (let j = c.i; j < c.i + c.size; j++) if (used.has(j)) clash = true;
+      if (clash) continue;
+      for (let j = c.i; j < c.i + c.size; j++) used.add(j);
+      out.push({kw, box:union(c.win.map(t => t.b)), score:c.sc});
+      if (!all) break;
+    }
   }
   return out;
 }
@@ -163,35 +209,56 @@ function mapBox(b, rot, sw, sh){ // rotated-canvas coords -> original frame coor
   return b;
 }
 function pickRotation(){
+  if (mode === 'page') return '0';
   const o = $('#orient').value;
   if (o !== 'all') return o === '0' ? '0' : o;
   return ['0', 'cw', 'ccw'][cycle++ % 3];
 }
+function isBlurry(cx, cy, cw, ch, now){
+  const w = 256, h = Math.max(8, Math.round(256 * ch / cw));
+  sharpC.width = w; sharpC.height = h;
+  sharpX.drawImage(video, cx, cy, cw, ch, 0, 0, w, h);
+  const d = sharpX.getImageData(0, 0, w, h).data; let tot = 0;
+  for (let y = 0; y < h - 1; y++) for (let x = 0; x < w - 1; x++) {
+    const i = (y * w + x) * 4, r = i + 4, b = i + w * 4;
+    const l = d[i] * .3 + d[i+1] * .59 + d[i+2] * .11;
+    tot += Math.abs(l - (d[r] * .3 + d[r+1] * .59 + d[r+2] * .11)) + Math.abs(l - (d[b] * .3 + d[b+1] * .59 + d[b+2] * .11));
+  }
+  const sh = tot / (w * h);
+  sharpRef = Math.max(sh, sharpRef * Math.pow(0.5, (now - sharpAt) / 2000)); sharpAt = now;
+  return sh < sharpRef * 0.6;
+}
 async function scanOnce(){
   const vw = video.videoWidth, vh = video.videoHeight; if (!vw) return;
-  const k = Math.min(1, MAX_SIDE / Math.max(vw, vh)), sw = Math.round(vw * k), sh = Math.round(vh * k);
-  if (overlay.width !== sw || overlay.height !== sh) { overlay.width = sw; overlay.height = sh; $('#stage').style.aspectRatio = sw + '/' + sh; }
+  const f = cropF, cw = vw * f, ch = vh * f, cx = (vw - cw) / 2, cy = (vh - ch) / 2, m0 = (1 - f) / 2;
+  const t = performance.now();
+  if ($('#blur').checked && isBlurry(cx, cy, cw, ch, t) && t - lastScanAt < 2000) { skipTimes.push(t); return; }
+  lastScanAt = t;
+  const k = Math.min(1, cfg.side / Math.max(vw, vh)), sw = Math.max(16, Math.round(cw * k)), sh = Math.max(16, Math.round(ch * k));
   const rot = pickRotation();
-  sctx.setTransform(1, 0, 0, 1, 0, 0);
-  if (rot === '0') { scanCanvas.width = sw; scanCanvas.height = sh; }
-  else { scanCanvas.width = sh; scanCanvas.height = sw; }
-  if (rot === 'cw') { sctx.translate(sh, 0); sctx.rotate(Math.PI / 2); }
-  if (rot === 'ccw') { sctx.translate(0, sw); sctx.rotate(-Math.PI / 2); }
-  sctx.drawImage(video, 0, 0, sw, sh);
-  const t0 = performance.now();
-  const { data } = await worker.recognize(scanCanvas, {}, {blocks:true});
-  const ms = Math.round(performance.now() - t0);
-  $('#timing').textContent = ms + ' ms · ' + ({0:'upright', cw:'spine ↓', ccw:'spine ↑'})[rot];
+  const c = document.createElement('canvas'), x = c.getContext('2d');
+  if (rot === '0') { c.width = sw; c.height = sh; } else { c.width = sh; c.height = sw; }
+  if (rot === 'cw') { x.translate(sh, 0); x.rotate(Math.PI / 2); }
+  if (rot === 'ccw') { x.translate(0, sw); x.rotate(-Math.PI / 2); }
+  x.drawImage(video, cx, cy, cw, ch, 0, 0, sw, sh);
+  const { data } = await scheduler.addJob('recognize', c, {}, {blocks:true});
   const now = performance.now();
+  scanTimes.push(now); scanTimes = scanTimes.filter(t => now - t < 4000);
+  skipTimes = skipTimes.filter(t => now - t < 4000);
+  $('#timing').textContent = (scanTimes.length / 4).toFixed(1) + ' scans/sec' + (skipTimes.length ? ' · ' + skipTimes.length + ' blurry skipped' : '');
   findMatches(flattenWords(data)).forEach(m => {
-    highlights.push({kw:m.kw, box:mapBox(m.box, rot, sw, sh), t:now});
+    const b = mapBox(m.box, rot, sw, sh);
+    highlights.push({kw:m.kw, box:{x0:m0 + b.x0 / sw * f, x1:m0 + b.x1 / sw * f, y0:m0 + b.y0 / sh * f, y1:m0 + b.y1 / sh * f}, t:now});
     registerFind(m.kw, now);
   });
 }
 async function loop(){
   while (running) {
-    try { await scanOnce(); } catch (e) { console.error(e); $('#status').textContent = 'Scan error'; }
-    await new Promise(r => setTimeout(r, 30));
+    if (inflight < cfg.workers) {
+      inflight++;
+      scanOnce().catch(e => console.error(e)).finally(() => inflight--);
+      await new Promise(r => setTimeout(r, mode === 'page' ? 700 : 40));
+    } else await new Promise(r => setTimeout(r, 25));
   }
 }
 
@@ -201,8 +268,7 @@ function registerFind(kw, now){
   f.count++;
   if (now - f.last > ALERT_GAP_MS) {
     f.time = new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-    beep(); if (navigator.vibrate) navigator.vibrate(120);
-    renderFound(); renderChips();
+    alertUser(); renderFound(); renderChips();
   }
   f.last = now;
 }
@@ -217,28 +283,51 @@ function renderFound(){
     ul.append(li);
   });
 }
-function beep(){
-  if (!audio) return;
-  const o = audio.createOscillator(), g = audio.createGain();
-  o.frequency.value = 880; g.gain.value = 0.08; o.connect(g); g.connect(audio.destination);
-  o.start(); o.stop(audio.currentTime + 0.12);
+function ensureAudio(){
+  try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); if (audio.resume) audio.resume(); } catch (e) {}
 }
+function beep(){
+  ensureAudio(); if (!audio) return;
+  const t = audio.currentTime;
+  [880, 1175, 1568].forEach((f, i) => {
+    const o = audio.createOscillator(), g = audio.createGain(), t0 = t + i * 0.2;
+    o.type = 'square'; o.frequency.value = f;
+    g.gain.setValueAtTime(0.9, t0); g.gain.exponentialRampToValueAtTime(0.01, t0 + 0.18);
+    o.connect(g); g.connect(audio.destination); o.start(t0); o.stop(t0 + 0.19);
+  });
+}
+function alertUser(){
+  beep();
+  try { if (navigator.vibrate) navigator.vibrate([250, 100, 250, 100, 400]); } catch (e) {}
+  const st = $('#stage'); st.classList.add('flash'); setTimeout(() => st.classList.remove('flash'), 500);
+}
+$('#test').onclick = alertUser;
+if (!navigator.vibrate) $('#vibnote').textContent = 'This browser can’t vibrate (iPhone Safari doesn’t support it), so matches also flash the screen border.';
 
 /* ---------- overlay ---------- */
 function draw(){
-  octx.clearRect(0, 0, overlay.width, overlay.height);
-  const now = performance.now(), lw = Math.max(3, overlay.width / 160);
+  const W = overlay.width, H = overlay.height;
+  octx.clearRect(0, 0, W, H);
+  if (running && cropF < 1) {
+    const m = (1 - cropF) / 2, gx = m * W, gy = m * H, gw = cropF * W, gh = cropF * H;
+    octx.fillStyle = 'rgba(11,18,32,.45)';
+    octx.fillRect(0, 0, W, gy); octx.fillRect(0, gy + gh, W, H - gy - gh);
+    octx.fillRect(0, gy, gx, gh); octx.fillRect(gx + gw, gy, W - gx - gw, gh);
+    octx.strokeStyle = 'rgba(255,255,255,.85)'; octx.lineWidth = Math.max(2, W / 300);
+    octx.strokeRect(gx, gy, gw, gh);
+  }
+  const now = performance.now(), lw = Math.max(3, W / 160), HIGHLIGHT_MS = mode === 'page' ? 4000 : 2200;
   highlights = highlights.filter(h => now - h.t < HIGHLIGHT_MS);
   highlights.forEach(h => {
-    const a = 1 - (now - h.t) / HIGHLIGHT_MS, b = h.box, pad = lw * 2;
+    const a = 1 - (now - h.t) / HIGHLIGHT_MS, pad = lw * 2;
+    const x0 = h.box.x0 * W - pad, y0 = h.box.y0 * H - pad, w = (h.box.x1 - h.box.x0) * W + 2 * pad, ht = (h.box.y1 - h.box.y0) * H + 2 * pad;
     octx.globalAlpha = Math.max(.25, a);
     octx.fillStyle = 'rgba(255,214,10,.25)'; octx.strokeStyle = '#ffd60a'; octx.lineWidth = lw;
-    octx.fillRect(b.x0 - pad, b.y0 - pad, b.x1 - b.x0 + 2 * pad, b.y1 - b.y0 + 2 * pad);
-    octx.strokeRect(b.x0 - pad, b.y0 - pad, b.x1 - b.x0 + 2 * pad, b.y1 - b.y0 + 2 * pad);
-    const fs = Math.max(14, overlay.width / 28); octx.font = '700 ' + fs + 'px system-ui,sans-serif';
-    const tw = octx.measureText(h.kw).width + fs, ty = Math.max(fs * 1.4, b.y0 - pad);
-    octx.fillStyle = '#ffd60a'; octx.fillRect(b.x0 - pad, ty - fs * 1.3, tw, fs * 1.3);
-    octx.fillStyle = '#14213d'; octx.fillText(h.kw, b.x0 - pad + fs / 2, ty - fs * 0.35);
+    octx.fillRect(x0, y0, w, ht); octx.strokeRect(x0, y0, w, ht);
+    const fs = Math.max(14, W / 28); octx.font = '700 ' + fs + 'px system-ui,sans-serif';
+    const tw = octx.measureText(h.kw).width + fs, ty = Math.max(fs * 1.4, y0);
+    octx.fillStyle = '#ffd60a'; octx.fillRect(x0, ty - fs * 1.3, tw, fs * 1.3);
+    octx.fillStyle = '#14213d'; octx.fillText(h.kw, x0 + fs / 2, ty - fs * 0.35);
   });
   octx.globalAlpha = 1;
   requestAnimationFrame(draw);
@@ -251,29 +340,40 @@ async function start(){
     $('#idle').textContent = 'Camera access needs a secure (https) page in a modern browser.'; return;
   }
   if (!keywords.length) addKw();
-  $('#go').disabled = true; $('#idle').textContent = 'Starting…';
+  cfg = mode === 'page' ? PAGE : (SPEEDS[$('#speed').value] || SPEEDS.balanced);
+  $('#go').disabled = true; $('#idle').style.display = 'flex'; $('#idle').textContent = 'Starting…';
+  ensureAudio();
   try {
-    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
     stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}, width:{ideal:1280}, height:{ideal:720}}, audio:false});
     video.srcObject = stream; await video.play();
+    const vw = video.videoWidth, vh = video.videoHeight, k = Math.min(1, 1000 / Math.max(vw, vh));
+    overlay.width = Math.round(vw * k); overlay.height = Math.round(vh * k);
+    $('#stage').style.aspectRatio = vw + '/' + vh;
     $('#idle').style.display = 'none';
   } catch (e) {
     $('#idle').textContent = 'Camera unavailable: allow camera permission for this page, then try again.';
     $('#go').disabled = false; return;
   }
   try {
-    if (!worker) {
+    if (!scheduler || builtKey !== mode + cfg.workers) {
       $('#status').textContent = 'Loading text engine (first time only)…';
-      worker = await Tesseract.createWorker('eng', 1, {
-        logger: m => { if (m.progress != null && !running) $('#status').textContent = m.status + ' ' + Math.round(m.progress * 100) + '%'; }
-      });
-      await worker.setParameters({tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT});
+      if (scheduler) { await scheduler.terminate(); scheduler = null; }
+      const sch = Tesseract.createScheduler();
+      const ws = await Promise.all(Array.from({length:cfg.workers}, async () => {
+        const w = await Tesseract.createWorker('eng', 1);
+        await w.setParameters({tessedit_pageseg_mode: mode === 'page' ? Tesseract.PSM.AUTO : Tesseract.PSM.SPARSE_TEXT});
+        return w;
+      }));
+      ws.forEach(w => sch.addWorker(w));
+      scheduler = sch; builtKey = mode + cfg.workers;
     }
   } catch (e) {
     $('#status').textContent = 'Could not load the text engine. Check your connection.';
     stop(); return;
   }
-  running = true; cycle = 0; $('#status').textContent = 'Scanning';
+  cropF = +$('#crop').value; sharpRef = 0; sharpAt = performance.now(); lastScanAt = 0; skipTimes = [];
+  running = true; cycle = 0; inflight = 0; scanTimes = [];
+  $('#status').textContent = 'Scanning'; $('#speed').disabled = true; $('#m-shelf').disabled = $('#m-page').disabled = true;
   $('#go').textContent = 'Stop'; $('#go').classList.add('on'); $('#go').disabled = false;
   loop();
 }
@@ -282,10 +382,28 @@ function stop(){
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null; video.srcObject = null; highlights = [];
   $('#idle').style.display = 'flex'; $('#idle').textContent = 'Stopped. Start the camera to scan again.';
-  $('#status').textContent = 'Idle'; $('#timing').textContent = '';
+  $('#status').textContent = 'Idle'; $('#timing').textContent = ''; $('#speed').disabled = false; $('#m-shelf').disabled = $('#m-page').disabled = false;
   $('#go').textContent = 'Start camera'; $('#go').classList.remove('on'); $('#go').disabled = false;
 }
 $('#go').onclick = () => running ? stop() : start();
+function setMode(m){
+  if (running) return;
+  mode = m;
+  $('#m-shelf').setAttribute('aria-checked', m === 'shelf'); $('#m-page').setAttribute('aria-checked', m === 'page');
+  $('#shelfOpts').style.display = m === 'shelf' ? '' : 'none';
+  $('#pageNote').style.display = m === 'page' ? '' : 'none';
+  $('#idle').textContent = m === 'page' ? 'Page mode: point the camera at a page of text and hold steady.' : 'Add the titles you’re after, then start the camera.';
+}
+let clrT;
+$('#clearKw').onclick = () => {
+  const b = $('#clearKw');
+  if (b.dataset.armed) { clearTimeout(clrT); keywords = []; saveKw(); renderChips(); return; }
+  b.dataset.armed = '1'; b.textContent = 'Tap again to clear all';
+  clrT = setTimeout(() => { delete b.dataset.armed; b.textContent = 'Clear all'; }, 3000);
+};
+$('#crop').onchange = e => cropF = +e.target.value;
+$('#m-shelf').onclick = () => setMode('shelf');
+$('#m-page').onclick = () => setMode('page');
 renderChips();
 </script>
 </body>
